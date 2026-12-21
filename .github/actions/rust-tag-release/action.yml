@@ -12,19 +12,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Validate release branch name
-      id: version
-      shell: bash
-      env:
-        BRANCH: ${{ github.event.pull_request.head.ref }}
-      run: |
-        VERSION="${BRANCH#release/}"
-        if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-          echo "::error::Branch '$BRANCH' does not match release/<semantic-version>"
-          exit 1
-        fi
-        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
     - name: Generate token
       id: psw_ci_token
       uses: actions/create-github-app-token@v3
@@ -40,13 +27,45 @@ runs:
         fetch-depth: 0
         fetch-tags: true
 
+    - name: Determine release version
+      id: version
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BRANCH: ${{ github.event.pull_request.head.ref }}
+      run: |
+        if [ "$EVENT_NAME" = "pull_request" ]; then
+          VERSION="${BRANCH#release/}"
+        else
+          VERSION=$(python3 - <<'PY'
+        import tomllib
+        with open("Cargo.toml", "rb") as fh:
+            data = tomllib.load(fh)
+        version = (
+            data.get("package", {}).get("version")
+            or data.get("workspace", {}).get("package", {}).get("version")
+            or ""
+        )
+        print(version)
+        PY
+          )
+        fi
+        if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::Version '$VERSION' does not match semantic versioning"
+          exit 1
+        fi
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
     - name: Tag release
       shell: bash
       env:
         TAG: v${{ steps.version.outputs.version }}
       run: |
+        if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+          echo "Tag $TAG already exists; skipping."
+          exit 0
+        fi
         git config --global user.email "ci@pilgrimagesoftware.com"
         git config --global user.name "Pilgrimage Software CI"
-        git pull
         git tag -a "$TAG" -m "Release ${{ steps.version.outputs.version }}"
         git push origin "$TAG"

@@ -34,8 +34,13 @@ jobs:
   tag-release:
     if: >
       inputs.environment == '' &&
-      github.event.pull_request.merged == true &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
+      (
+        (github.event_name == 'pull_request' &&
+          github.event.pull_request.merged == true &&
+          startsWith(github.event.pull_request.head.ref, 'release/')) ||
+        (github.event_name == 'push' &&
+          github.ref_name == inputs.release-branch)
+      )
     runs-on: ubuntu-latest
     steps:
       - uses: pilgrimagesoftware/github-actions/.github/actions/rust-tag-release@master
@@ -47,8 +52,13 @@ jobs:
   tag-release-env:
     if: >
       inputs.environment != '' &&
-      github.event.pull_request.merged == true &&
-      startsWith(github.event.pull_request.head.ref, 'release/')
+      (
+        (github.event_name == 'pull_request' &&
+          github.event.pull_request.merged == true &&
+          startsWith(github.event.pull_request.head.ref, 'release/')) ||
+        (github.event_name == 'push' &&
+          github.ref_name == inputs.release-branch)
+      )
     environment: ${{ inputs.environment }}
     runs-on: ubuntu-latest
     steps:

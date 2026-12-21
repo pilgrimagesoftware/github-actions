@@ -1,0 +1,193 @@
+name: Rust Prepare Release Steps
+description: Shared steps for rust-prepare-release.yaml
+
+inputs:
+  app-id:
+    required: true
+  private-key:
+    required: true
+  project-number:
+    required: false
+    default: "0"
+  base-branch:
+    required: true
+  reviewer:
+    required: true
+  release-label:
+    required: true
+  commit-files:
+    required: true
+  auto-merge:
+    required: true
+  merge-method:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Generate token
+      id: psw_ci_token
+      uses: actions/create-github-app-token@v3
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0 # full history required for git-cliff
+        fetch-tags: true
+        show-progress: true
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Install git-cliff
+      uses: taiki-e/install-action@v2
+      with:
+        tool: git-cliff
+
+    - name: Install cargo-edit
+      uses: taiki-e/install-action@v2
+      with:
+        # 0.13.14+ needs rustc 1.97. This workflow installs no toolchain, so
+        # the version that matters is whatever the runner image ships, not
+        # any consumer's rust-toolchain.toml. ubuntu-latest ships Cargo
+        # 1.99.0, and no consumer pins below 1.99.0, so the 0.13.13 pin added
+        # in PR #7 is no longer needed.
+        tool: cargo-edit
+
+    - name: Determine next version
+      id: version
+      shell: bash
+      run: |
+        NEXT_VERSION=$(git-cliff --bumped-version)
+        echo "version=${NEXT_VERSION#v}" >> "$GITHUB_OUTPUT"
+
+    - name: Bump Cargo.toml
+      shell: bash
+      run: |
+        cargo set-version ${{ steps.version.outputs.version }}
+
+    - name: Update changelog
+      shell: bash
+      run: |
+        git-cliff --tag v${{ steps.version.outputs.version }} --unreleased --prepend CHANGELOG.md
+
+    - name: Push release branch
+      id: push_branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}"
+
+        BRANCH="release/${{ steps.version.outputs.version }}"
+        git checkout -b "$BRANCH"
+
+        if git diff --quiet -- ${{ inputs.commit-files }}; then
+          echo "::error::Nothing to release at version ${{ steps.version.outputs.version }}."
+          echo "::error::git-cliff computed this as the next version, but ${{ inputs.commit-files }} already match what this run would have produced."
+          echo "::error::Likely causes: (1) no new conventional commits (feat:/fix:/etc.) have landed since the last release; or (2) no git tag exists yet for a prior release, so git-cliff cannot compute a version relative to history and keeps recomputing the same fallback version on every run (see 'Determine next version' step output above)."
+          echo "::error::If (2), a git tag needs to be created for the most recent release before this workflow can advance past ${{ steps.version.outputs.version }}."
+          exit 1
+        fi
+
+        git push --force origin "HEAD:$BRANCH"
+
+        echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+        echo "head_oid=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Commit version bump (signed via GitHub API)
+      id: release_branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      run: |
+        BRANCH="${{ steps.push_branch.outputs.branch }}"
+        HEAD_OID="${{ steps.push_branch.outputs.head_oid }}"
+
+        python3 - \
+          "${{ github.repository }}" \
+          "$BRANCH" \
+          "$HEAD_OID" \
+          "chore(release): ${{ steps.version.outputs.version }}" \
+          ${{ inputs.commit-files }} <<'PY' > /tmp/commit-request.json
+        import base64
+        import json
+        import sys
+
+        repo, branch, head_oid, message, *paths = sys.argv[1:]
+
+        additions = []
+        for path in paths:
+            with open(path, "rb") as fh:
+                additions.append(
+                    {"path": path, "contents": base64.b64encode(fh.read()).decode("ascii")}
+                )
+
+        payload = {
+            "branch": {"repositoryNameWithOwner": repo, "branchName": branch},
+            "message": {"headline": message},
+            "expectedHeadOid": head_oid,
+            "fileChanges": {"additions": additions},
+        }
+        print(
+            json.dumps(
+                {
+                    "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+                    "variables": {"input": payload},
+                }
+            )
+        )
+        PY
+        gh api graphql --input /tmp/commit-request.json
+
+        echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+    - name: Open or update release PR
+      id: create_pull_request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      run: |
+        BRANCH="${{ steps.release_branch.outputs.branch }}"
+        BODY="Automated release PR. Review the changelog and version bump before merging."
+
+        EXISTING_STATE=$(gh pr view "$BRANCH" --json state --jq .state 2>/dev/null || echo "NONE")
+        if [ "$EXISTING_STATE" = "OPEN" ]; then
+          PR_URL=$(gh pr view "$BRANCH" --json url --jq .url)
+          gh pr edit "$BRANCH" --title "Release ${{ steps.version.outputs.version }}" --body "$BODY"
+        else
+          PR_URL=$(gh pr create \
+            --base ${{ inputs.base-branch }} \
+            --head "$BRANCH" \
+            --title "Release ${{ steps.version.outputs.version }}" \
+            --body "$BODY" \
+            --label ${{ inputs.release-label }} \
+            --reviewer ${{ inputs.reviewer }})
+        fi
+
+        echo "pull-request-url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+    - name: Add PR to project
+      id: add_pr_to_project
+      if: inputs.project-number != '' && inputs.project-number != '0'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      run: |
+        gh project item-add ${{ inputs.project-number }} \
+          --owner ${{ github.repository_owner }} \
+          --url ${{ steps.create_pull_request.outputs.pull-request-url }}
+
+    # Enabled with the app token so the eventual merge triggers the caller's
+    # `pull_request: closed` tag workflow; a GITHUB_TOKEN merge would not.
+    - name: Enable auto-merge on release PR
+      if: inputs.auto-merge == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      run: |
+        gh pr merge "${{ steps.create_pull_request.outputs.pull-request-url }}" \
+          --auto --${{ inputs.merge-method }}

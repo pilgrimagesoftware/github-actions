@@ -19,11 +19,14 @@ runs:
         app-id: ${{ inputs.app-id }}
         private-key: ${{ inputs.private-key }}
 
-    - name: Checkout ${{ inputs.release-branch }}
+    # On push, check out the pushed commit, not the branch tip: runs queue
+    # behind `concurrency: release`, and a later push would move the tip, so
+    # the version and the tagged commit could differ.
+    - name: Checkout ${{ github.event_name == 'push' && github.sha || inputs.release-branch }}
       uses: actions/checkout@v7
       with:
         token: ${{ steps.psw_ci_token.outputs.token }}
-        ref: ${{ inputs.release-branch }}
+        ref: ${{ github.event_name == 'push' && github.sha || inputs.release-branch }}
         fetch-depth: 0
         fetch-tags: true
 
@@ -32,31 +35,18 @@ runs:
       shell: bash
       env:
         EVENT_NAME: ${{ github.event_name }}
-        BRANCH: ${{ github.event.pull_request.head.ref }}
+        HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        REPO: ${{ github.repository }}
+        # App token: the caller's GITHUB_TOKEN may only grant contents, and the
+        # commit->PR lookup needs pull-requests read.
+        GH_TOKEN: ${{ steps.psw_ci_token.outputs.token }}
+      # An empty version means a push that isn't a release/* merge: skip.
       run: |
-        if [ "$EVENT_NAME" = "pull_request" ]; then
-          VERSION="${BRANCH#release/}"
-        else
-          VERSION=$(python3 - <<'PY'
-        import tomllib
-        with open("Cargo.toml", "rb") as fh:
-            data = tomllib.load(fh)
-        version = (
-            data.get("package", {}).get("version")
-            or data.get("workspace", {}).get("package", {}).get("version")
-            or ""
-        )
-        print(version)
-        PY
-          )
-        fi
-        if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
-          echo "::error::Version '$VERSION' does not match semantic versioning"
-          exit 1
-        fi
+        VERSION="$("$GITHUB_ACTION_PATH/release-version.sh")"
         echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
     - name: Tag release
+      if: steps.version.outputs.version != ''
       shell: bash
       env:
         TAG: v${{ steps.version.outputs.version }}
